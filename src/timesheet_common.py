@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 
 PORTAL_URL = "https://www.ultimatix.net/uxportal/uxportalhome.html/Megamenu"
-TIMESHEET_URL = "https://timesheet.ultimatix.net/timesheet/"
+TIMESHEET_URL = "https://timesheet.ultimatix.net/timesheetEntry/"
 WAIT_TIMEOUT = 30
 NETWORK_TIMEOUT = 600
 NAVIGATION_RETRIES = 5

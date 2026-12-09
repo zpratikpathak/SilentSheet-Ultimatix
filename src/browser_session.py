@@ -61,6 +61,7 @@ TRANSIENT_PAGE_MARKERS = (
     "service unavailable",
     "gateway time-out",
 )
+PREFER_EDGE_FILE = Path(__file__).resolve().parent.parent / "runtime" / ".prefer_edge"
 
 
 class EasyAuthUnavailableError(Exception):
@@ -102,17 +103,28 @@ def configure_browser_options(options, headless: bool):
     return options
 
 
+def _launch_edge(headless: bool):
+    options = configure_browser_options(EdgeOptions(), headless)
+    service = EdgeService(log_output=subprocess.DEVNULL)
+    return webdriver.Edge(service=service, options=options), "Edge"
+
+
 def launch_browser(headless: bool, logger: logging.Logger | None = None):
+    try:
+        PREFER_EDGE_FILE.stat()
+    except FileNotFoundError:
+        pass
+    else:
+        print("Using Microsoft Edge (saved browser preference).")
+        return _launch_edge(headless)
+
     try:
         options = configure_browser_options(ChromeOptions(), headless)
         service = ChromeService(log_output=subprocess.DEVNULL)
         return webdriver.Chrome(service=service, options=options), "Chrome"
     except Exception as chrome_error:
-        first_line = (
-            str(chrome_error).strip().splitlines()[0]
-            if str(chrome_error)
-            else type(chrome_error).__name__
-        )
+        lines = str(chrome_error).strip().splitlines()
+        first_line = lines[0] if lines else type(chrome_error).__name__
         if logger:
             logger.error(
                 "Chrome failed to launch, falling back to Edge: %s", chrome_error
@@ -121,9 +133,19 @@ def launch_browser(headless: bool, logger: logging.Logger | None = None):
             f"Chrome failed to launch ({type(chrome_error).__name__}: {first_line}). "
             "Falling back to Microsoft Edge..."
         )
-        options = configure_browser_options(EdgeOptions(), headless)
-        service = EdgeService(log_output=subprocess.DEVNULL)
-        return webdriver.Edge(service=service, options=options), "Edge"
+        try:
+            PREFER_EDGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            PREFER_EDGE_FILE.touch()
+        except OSError as error:
+            message = f"Could not save Edge preference to {PREFER_EDGE_FILE}: {error}"
+            print(message)
+            if logger:
+                logger.error(message)
+            notify(
+                "SilentSheet",
+                "Couldn't save the Edge preference. Chrome may be tried again next time.",
+            )
+        return _launch_edge(headless)
 
 
 def is_transient_navigation_error(error: Exception) -> bool:
