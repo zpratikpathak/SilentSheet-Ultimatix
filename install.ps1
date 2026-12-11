@@ -15,6 +15,9 @@
 .EXAMPLE
     # cd into an empty folder first, then paste:
     powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/zpratikpathak/SilentSheet-Ultimatix/home/install.ps1 | iex"
+
+    # OR if raw.githubusercontent.com is blocked on your network:
+    powershell -ExecutionPolicy Bypass -c "irm https://gh-proxy.org/https://raw.githubusercontent.com/zpratikpathak/SilentSheet-Ultimatix/home/install.ps1 | iex"
 #>
 
 $ErrorActionPreference = 'Stop'
@@ -48,14 +51,6 @@ function Invoke-GitHubGitApi {
             }
             return ($text | ConvertFrom-Json)
         } catch {
-            $statusCode = $null
-            if ($null -ne $_.Exception -and $null -ne $_.Exception.Response) {
-                try { $statusCode = [int]$_.Exception.Response.StatusCode } catch { }
-            }
-            $errText = "$($_.Exception.Message) $(if ($_.ErrorDetails) { $_.ErrorDetails.Message })"
-            if ($statusCode -notin @(403, 429) -and $errText -notmatch 'rate limit|secondary rate limit|too many requests') {
-                throw
-            }
             $script:useProxy = $true
         }
     }
@@ -83,12 +78,67 @@ function Get-GitBlobSha1 {
     }
 }
 
+function Install-FromTarballLastResort {
+    param([Parameter(Mandatory = $true)][string]$DestinationDir)
+
+    $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+    if (-not (Test-Path -LiteralPath $tarExe -PathType Leaf)) {
+        $tarCmd = Get-Command 'tar.exe' -ErrorAction SilentlyContinue
+        if ($tarCmd) { $tarExe = $tarCmd.Source }
+    }
+    if (-not $tarExe -or -not (Test-Path -LiteralPath $tarExe -PathType Leaf)) {
+        throw "Built-in tar.exe was not found on this system."
+    }
+
+    $tarUrls = @(
+        'https://github.com/zpratikpathak/SilentSheet-Ultimatix/archive/refs/heads/home.tar.gz',
+        'https://codeload.github.com/zpratikpathak/SilentSheet-Ultimatix/tar.gz/refs/heads/home',
+        'https://api.github.com/repos/zpratikpathak/SilentSheet-Ultimatix/tarball/home',
+        'https://gh-proxy.org/https://github.com/zpratikpathak/SilentSheet-Ultimatix/archive/refs/heads/home.tar.gz'
+    )
+
+    $errors = [System.Collections.Generic.List[string]]::new()
+    foreach ($tarUrl in $tarUrls) {
+        $tmpTar     = Join-Path ([System.IO.Path]::GetTempPath()) ("silentsheet_install_" + [guid]::NewGuid().ToString('N') + ".tar.gz")
+        $tmpExtract = Join-Path ([System.IO.Path]::GetTempPath()) ("silentsheet_extract_" + [guid]::NewGuid().ToString('N'))
+        try {
+            Invoke-WebRequest -Uri $tarUrl -Headers @{ 'User-Agent' = 'SilentSheet-Installer' } -OutFile $tmpTar -UseBasicParsing -ErrorAction Stop
+            if (-not (Test-Path -LiteralPath $tmpTar -PathType Leaf) -or (Get-Item -LiteralPath $tmpTar).Length -le 0) {
+                throw "Downloaded archive was empty."
+            }
+
+            New-Item -ItemType Directory -Path $tmpExtract -Force | Out-Null
+            $tarOut = & $tarExe -xzf $tmpTar --strip-components=1 -C $tmpExtract 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) {
+                throw "tar.exe exited with code ${LASTEXITCODE}: $($tarOut.Trim())"
+            }
+
+            if (-not (Test-Path -LiteralPath (Join-Path $tmpExtract 'setup.ps1') -PathType Leaf)) {
+                throw "Extracted archive did not contain setup.ps1."
+            }
+
+            foreach ($item in (Get-ChildItem -LiteralPath $tmpExtract -Force)) {
+                Copy-Item -LiteralPath $item.FullName -Destination $DestinationDir -Recurse -Force -ErrorAction Stop
+            }
+            return
+        } catch {
+            $errors.Add("${tarUrl}: $($_.Exception.Message)")
+        } finally {
+            if (Test-Path -LiteralPath $tmpTar) { Remove-Item -LiteralPath $tmpTar -Force -ErrorAction SilentlyContinue }
+            if (Test-Path -LiteralPath $tmpExtract) { Remove-Item -LiteralPath $tmpExtract -Recurse -Force -ErrorAction SilentlyContinue }
+        }
+    }
+
+    throw "All .tar.gz fallback URLs failed: $($errors -join ' | ')"
+}
+
 # Save the bootstrap setup.ps1 to the USER'S current directory (not %TEMP%)
 # so that $PSScriptRoot inside setup.ps1 resolves to the intended install
 # folder. Use a unique filename so it doesn't collide with the real
 # setup.ps1 that gets written from the repository blobs a moment later.
-$installDir = $PWD.Path
-$tmpSetup   = Join-Path $installDir '_silentsheet_installer.ps1'
+$installDir  = $PWD.Path
+$tmpSetup    = Join-Path $installDir '_silentsheet_installer.ps1'
+$usedTarball = $false
 
 Write-Host ""
 Write-Host " Installing SilentSheet into: $installDir" -ForegroundColor Cyan
@@ -111,13 +161,26 @@ try {
     }
     [System.IO.File]::WriteAllBytes($tmpSetup, $setupBytes)
 } catch {
-    Write-Host " [X] Couldn't download the SilentSheet installer." -ForegroundColor Red
-    Write-Host "     $($_.Exception.Message)" -ForegroundColor DarkGray
-    exit 1
+    Write-Host " [!] Git Blobs API unavailable ($($_.Exception.Message)). Falling back to .tar.gz archive..." -ForegroundColor Yellow
+    try {
+        Install-FromTarballLastResort -DestinationDir $installDir
+        $usedTarball = $true
+        Write-Host " [+] Extracted SilentSheet via .tar.gz fallback." -ForegroundColor Green
+    } catch {
+        Write-Host " [X] Couldn't download the SilentSheet installer." -ForegroundColor Red
+        Write-Host "     $($_.Exception.Message)" -ForegroundColor DarkGray
+        exit 1
+    }
 }
 
-try {
-    & $tmpSetup -Install
-} finally {
-    Remove-Item $tmpSetup -Force -ErrorAction SilentlyContinue
+if ($usedTarball) {
+    & (Join-Path $installDir 'setup.ps1')
+    Write-Host " Opening GitHub repository in your browser..." -ForegroundColor Cyan
+    Start-Process "https://github.com/zpratikpathak/SilentSheet-Ultimatix"
+} else {
+    try {
+        & $tmpSetup -Install
+    } finally {
+        Remove-Item $tmpSetup -Force -ErrorAction SilentlyContinue
+    }
 }

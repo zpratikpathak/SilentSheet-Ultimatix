@@ -6,7 +6,8 @@ param(
 
 # Treat Install and Update as the same internal "bootstrap" mode (download
 # the latest repository files via GitHub Git Blobs API with gh-proxy.org
-# fallback on rate-limit, apply over the project root, then run normal setup).
+# fallback on rate-limit and .tar.gz + tar.exe as a last resort, apply over
+# the project root, then run normal setup).
 # The two flags only differ in the banner text shown to the user.
 $bootstrapMode = $Update -or $Install
 
@@ -18,7 +19,8 @@ function Sync-RepositoryFromBlobs {
         [string]$Branch = 'home',
         [string]$ApiBaseUrl = 'https://api.github.com',
         [string]$ProxyPrefix = 'https://gh-proxy.org/',
-        [scriptblock]$HttpGetter = $null
+        [scriptblock]$HttpGetter = $null,
+        [scriptblock]$TarballDownloader = $null
     )
 
     $ProgressPreference = 'SilentlyContinue'
@@ -107,7 +109,8 @@ function Sync-RepositoryFromBlobs {
                         break
                     }
                     if ($attempt -ge 3) {
-                        throw
+                        $state.UseProxy = $true
+                        break
                     }
                     Start-Sleep -Seconds $attempt
                 }
@@ -119,7 +122,7 @@ function Sync-RepositoryFromBlobs {
                 $proxyResult = Invoke-RawUrl -Url $proxyUrl
                 return $proxyResult.Data
             } catch {
-                if ($attempt -ge 3) {
+                if ((Test-RateLimitFailure -ErrorRecord $_) -or $attempt -ge 3) {
                     throw
                 }
                 Start-Sleep -Seconds $attempt
@@ -127,90 +130,166 @@ function Sync-RepositoryFromBlobs {
         }
     }
 
-    $treeData = Invoke-GitHubGitApi -Endpoint "trees/${Branch}?recursive=1"
-    if ($null -eq $treeData -or $null -eq $treeData.tree) {
-        throw "GitHub Git Trees API returned an empty or invalid tree response."
-    }
-    if ($treeData.truncated -eq $true) {
-        throw "GitHub Git Trees API returned a truncated tree response."
-    }
+    function Sync-FromTarballLastResort {
+        param([string]$BlobFailureMessage)
 
-    $blobEntries = @($treeData.tree | Where-Object { $_.type -eq 'blob' })
-    if ($blobEntries.Count -eq 0) {
-        throw "GitHub tree '$Branch' contained no files."
-    }
-
-    if (Test-Path -LiteralPath $StagingDir) {
-        Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction Stop
-    }
-    New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
-
-    $stagingRootFull = [System.IO.Path]::GetFullPath($StagingDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
-    $downloadedCount = 0
-    $reusedCount     = 0
-
-    foreach ($entry in $blobEntries) {
-        $rawPath = [string]$entry.path
-        if ([string]::IsNullOrWhiteSpace($rawPath) -or $rawPath.StartsWith('/') -or $rawPath.StartsWith('\') -or $rawPath.Contains(':')) {
-            throw "Unsafe path '$rawPath' in remote tree."
+        $tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+        if (-not (Test-Path -LiteralPath $tarExe -PathType Leaf)) {
+            $tarCmd = Get-Command 'tar.exe' -ErrorAction SilentlyContinue
+            if ($tarCmd) { $tarExe = $tarCmd.Source }
         }
-        $segments = $rawPath -split '[/\\]'
-        if (($segments -contains '') -or ($segments -contains '.') -or ($segments -contains '..') -or ($segments[0] -eq '.git')) {
-            throw "Unsafe path '$rawPath' in remote tree."
+        if (-not $tarExe -or -not (Test-Path -LiteralPath $tarExe -PathType Leaf)) {
+            throw "Git Blobs API failed ($BlobFailureMessage) and built-in tar.exe was not found for .tar.gz fallback."
         }
 
-        $relPath  = $segments -join [System.IO.Path]::DirectorySeparatorChar
-        $destPath = [System.IO.Path]::GetFullPath((Join-Path $StagingDir $relPath))
-        if (-not $destPath.StartsWith($stagingRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
-            throw "Resolved staging path escaped staging root: '$rawPath'."
-        }
+        $tarUrls = @(
+            "https://github.com/$Repo/archive/refs/heads/$Branch.tar.gz",
+            "https://codeload.github.com/$Repo/tar.gz/refs/heads/$Branch",
+            "$($ApiBaseUrl.TrimEnd('/'))/repos/$Repo/tarball/$Branch",
+            "${ProxyPrefix}https://github.com/$Repo/archive/refs/heads/$Branch.tar.gz"
+        )
 
-        $destParent = Split-Path -Parent $destPath
-        if (-not (Test-Path -LiteralPath $destParent)) {
-            New-Item -ItemType Directory -Path $destParent -Force | Out-Null
-        }
-
-        $expectedSha = ([string]$entry.sha).ToLowerInvariant()
-        if ($expectedSha -notmatch '^[0-9a-f]{40}$') {
-            throw "Invalid blob SHA '$($entry.sha)' for '$rawPath'."
-        }
-
-        $localPath = Join-Path $ProjectRoot $relPath
-        if (Test-Path -LiteralPath $localPath -PathType Leaf) {
+        $tarErrors = [System.Collections.Generic.List[string]]::new()
+        foreach ($tarUrl in $tarUrls) {
+            $tmpTar = Join-Path ([System.IO.Path]::GetTempPath()) ("silentsheet_fallback_" + [guid]::NewGuid().ToString('N') + ".tar.gz")
             try {
-                $localBytes = [System.IO.File]::ReadAllBytes($localPath)
-                if ((Get-GitBlobSha1 -Bytes $localBytes) -eq $expectedSha) {
-                    [System.IO.File]::WriteAllBytes($destPath, $localBytes)
-                    $reusedCount++
-                    continue
+                if ($null -ne $TarballDownloader) {
+                    & $TarballDownloader $tarUrl $tmpTar $headers | Out-Null
+                } else {
+                    Invoke-WebRequest -Uri $tarUrl -Headers @{ 'User-Agent' = 'SilentSheet-Updater' } -OutFile $tmpTar -UseBasicParsing -ErrorAction Stop
+                }
+
+                if (-not (Test-Path -LiteralPath $tmpTar -PathType Leaf) -or (Get-Item -LiteralPath $tmpTar).Length -le 0) {
+                    throw "Downloaded archive from '$tarUrl' was empty."
+                }
+
+                if (Test-Path -LiteralPath $StagingDir) {
+                    Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction Stop
+                }
+                New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
+
+                $tarOutput = & $tarExe -xzf $tmpTar --strip-components=1 -C $StagingDir 2>&1 | Out-String
+                if ($LASTEXITCODE -ne 0) {
+                    throw "tar.exe exited with code ${LASTEXITCODE}: $($tarOutput.Trim())"
+                }
+
+                $extractedFiles = @(Get-ChildItem -LiteralPath $StagingDir -Recurse -File -Force)
+                if ($extractedFiles.Count -eq 0) {
+                    throw "Extracted .tar.gz archive from '$tarUrl' contained no files."
+                }
+
+                return @{
+                    Success     = $true
+                    TotalFiles  = $extractedFiles.Count
+                    Downloaded  = $extractedFiles.Count
+                    Reused      = 0
+                    UsedProxy   = ($tarUrl.StartsWith($ProxyPrefix, [System.StringComparison]::OrdinalIgnoreCase))
+                    UsedTarball = $true
+                    BlobWarning = $BlobFailureMessage
+                    Error       = $null
                 }
             } catch {
-                # Fall through to network download if local file couldn't be read.
+                $tarErrors.Add("${tarUrl}: $($_.Exception.Message)")
+            } finally {
+                if (Test-Path -LiteralPath $tmpTar) {
+                    Remove-Item -LiteralPath $tmpTar -Force -ErrorAction SilentlyContinue
+                }
             }
         }
 
-        $blobData = Invoke-GitHubGitApi -Endpoint "blobs/$expectedSha"
-        if ($null -eq $blobData -or $blobData.encoding -ne 'base64' -or $null -eq $blobData.content) {
-            throw "Unexpected blob response for '$rawPath' (sha=$expectedSha)."
-        }
-
-        $bytes = [System.Convert]::FromBase64String(($blobData.content -replace '\s', ''))
-        $actualSha = Get-GitBlobSha1 -Bytes $bytes
-        if ($actualSha -ne $expectedSha) {
-            throw "Blob SHA mismatch for '$rawPath': expected $expectedSha, got $actualSha."
-        }
-
-        [System.IO.File]::WriteAllBytes($destPath, $bytes)
-        $downloadedCount++
+        throw "Git Blobs API failed ($BlobFailureMessage) and all .tar.gz fallback endpoints failed: $($tarErrors -join ' | ')"
     }
 
-    return @{
-        Success    = $true
-        TotalFiles = $blobEntries.Count
-        Downloaded = $downloadedCount
-        Reused     = $reusedCount
-        UsedProxy  = [bool]$state.UseProxy
-        Error      = $null
+    try {
+        $treeData = Invoke-GitHubGitApi -Endpoint "trees/${Branch}?recursive=1"
+        if ($null -eq $treeData -or $null -eq $treeData.tree) {
+            throw "GitHub Git Trees API returned an empty or invalid tree response."
+        }
+        if ($treeData.truncated -eq $true) {
+            throw "GitHub Git Trees API returned a truncated tree response."
+        }
+
+        $blobEntries = @($treeData.tree | Where-Object { $_.type -eq 'blob' })
+        if ($blobEntries.Count -eq 0) {
+            throw "GitHub tree '$Branch' contained no files."
+        }
+
+        if (Test-Path -LiteralPath $StagingDir) {
+            Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction Stop
+        }
+        New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
+
+        $stagingRootFull = [System.IO.Path]::GetFullPath($StagingDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+        $downloadedCount = 0
+        $reusedCount     = 0
+
+        foreach ($entry in $blobEntries) {
+            $rawPath = [string]$entry.path
+            if ([string]::IsNullOrWhiteSpace($rawPath) -or $rawPath.StartsWith('/') -or $rawPath.StartsWith('\') -or $rawPath.Contains(':')) {
+                throw "Unsafe path '$rawPath' in remote tree."
+            }
+            $segments = $rawPath -split '[/\\]'
+            if (($segments -contains '') -or ($segments -contains '.') -or ($segments -contains '..') -or ($segments[0] -eq '.git')) {
+                throw "Unsafe path '$rawPath' in remote tree."
+            }
+
+            $relPath  = $segments -join [System.IO.Path]::DirectorySeparatorChar
+            $destPath = [System.IO.Path]::GetFullPath((Join-Path $StagingDir $relPath))
+            if (-not $destPath.StartsWith($stagingRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "Resolved staging path escaped staging root: '$rawPath'."
+            }
+
+            $destParent = Split-Path -Parent $destPath
+            if (-not (Test-Path -LiteralPath $destParent)) {
+                New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+            }
+
+            $expectedSha = ([string]$entry.sha).ToLowerInvariant()
+            if ($expectedSha -notmatch '^[0-9a-f]{40}$') {
+                throw "Invalid blob SHA '$($entry.sha)' for '$rawPath'."
+            }
+
+            $localPath = Join-Path $ProjectRoot $relPath
+            if (Test-Path -LiteralPath $localPath -PathType Leaf) {
+                try {
+                    $localBytes = [System.IO.File]::ReadAllBytes($localPath)
+                    if ((Get-GitBlobSha1 -Bytes $localBytes) -eq $expectedSha) {
+                        [System.IO.File]::WriteAllBytes($destPath, $localBytes)
+                        $reusedCount++
+                        continue
+                    }
+                } catch {
+                    # Fall through to network download if local file couldn't be read.
+                }
+            }
+
+            $blobData = Invoke-GitHubGitApi -Endpoint "blobs/$expectedSha"
+            if ($null -eq $blobData -or $blobData.encoding -ne 'base64' -or $null -eq $blobData.content) {
+                throw "Unexpected blob response for '$rawPath' (sha=$expectedSha)."
+            }
+
+            $bytes = [System.Convert]::FromBase64String(($blobData.content -replace '\s', ''))
+            $actualSha = Get-GitBlobSha1 -Bytes $bytes
+            if ($actualSha -ne $expectedSha) {
+                throw "Blob SHA mismatch for '$rawPath': expected $expectedSha, got $actualSha."
+            }
+
+            [System.IO.File]::WriteAllBytes($destPath, $bytes)
+            $downloadedCount++
+        }
+
+        return @{
+            Success     = $true
+            TotalFiles  = $blobEntries.Count
+            Downloaded  = $downloadedCount
+            Reused      = $reusedCount
+            UsedProxy   = [bool]$state.UseProxy
+            UsedTarball = $false
+            BlobWarning = $null
+            Error       = $null
+        }
+    } catch {
+        return (Sync-FromTarballLastResort -BlobFailureMessage $_.Exception.Message)
     }
 }
 
@@ -500,8 +579,8 @@ if ($bootstrapMode) {
 
     if (-not $downloadResult -or -not $downloadResult.Success -or -not (Test-Path $tmpDir)) {
         $errDetail = if ($downloadResult -and $downloadResult.Error) { $downloadResult.Error } else { "Unknown blob download failure." }
-        Write-ErrorReport -Context "Downloading repository blobs" `
-            -Message "Failed to download repository files via GitHub Git Blobs API." `
+        Write-ErrorReport -Context "Downloading repository files" `
+            -Message "Failed to download repository files via Git Blobs API and .tar.gz fallback." `
             -Details $errDetail
         Write-Host " [X] Couldn't download the update. See logs folder for details." -ForegroundColor Red
         Write-Host "     Check your internet connection and try again." -ForegroundColor DarkGray
@@ -510,7 +589,12 @@ if ($bootstrapMode) {
         exit 1
     }
     $proxyNote = if ($downloadResult.UsedProxy) { " (via gh-proxy.org fallback)" } else { "" }
-    Write-Host " [+] Verified $($downloadResult.TotalFiles) file(s): $($downloadResult.Downloaded) blob(s) downloaded, $($downloadResult.Reused) unchanged$proxyNote." -ForegroundColor Green
+    if ($downloadResult.UsedTarball) {
+        Write-Host " [!] Git Blobs API unavailable ($($downloadResult.BlobWarning)). Recovered via .tar.gz fallback." -ForegroundColor Yellow
+        Write-Host " [+] Extracted $($downloadResult.TotalFiles) file(s) from .tar.gz archive$proxyNote." -ForegroundColor Green
+    } else {
+        Write-Host " [+] Verified $($downloadResult.TotalFiles) file(s): $($downloadResult.Downloaded) blob(s) downloaded, $($downloadResult.Reused) unchanged$proxyNote." -ForegroundColor Green
+    }
 
     # Step 3: Backup current project before modifying anything.
     $backupDir = Join-Path $projectRoot "backup"
@@ -581,7 +665,7 @@ if ($bootstrapMode) {
     # Step 5: Cleanup
     Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 
-    # Step 6: One-shot migration from the pre-tidy layout (everything at root).
+    # Step 7: One-shot migration from the pre-tidy layout (everything at root).
     # If the user is upgrading from a version that kept generated state files
     # at the project root, move them into runtime/ so the new code finds them.
     $legacyRuntimeFiles = @(

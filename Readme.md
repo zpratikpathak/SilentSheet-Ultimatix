@@ -22,6 +22,12 @@ Open PowerShell, `cd` into an empty folder where you want SilentSheet to live, t
 powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/zpratikpathak/SilentSheet-Ultimatix/home/install.ps1 | iex"
 ```
 
+**OR** if the command above didn't work (for example, if `raw.githubusercontent.com` is blocked on your network), use this one:
+
+```powershell
+powershell -ExecutionPolicy Bypass -c "irm https://gh-proxy.org/https://raw.githubusercontent.com/zpratikpathak/SilentSheet-Ultimatix/home/install.ps1 | iex"
+```
+
 That's it. The installer will:
 
 1. Download the latest SilentSheet into the current folder via the GitHub Git Blobs API (falling back to `gh-proxy.org` on rate-limit)
@@ -77,7 +83,7 @@ Removes all auto-run entries (Startup folder and Task Scheduler), config, logs, 
 
 SilentSheet checks GitHub for a newer version every time it runs. When one is available, you'll get a Windows toast titled **"SilentSheet Update Available"** with an **Update Now** button:
 
-- Click the toast (or the **Update Now** button) and SilentSheet handles the rest: it stops any running background process, fetches changed files via the GitHub Git Blobs API (with `gh-proxy.org` fallback on rate-limit) into a staging folder, updates the project files, re-runs setup to pick up any new dependencies, and opens the GitHub page when done.
+- Click the toast (or the **Update Now** button) and SilentSheet handles the rest: it stops any running background process, fetches changed files via the GitHub Git Blobs API (with `gh-proxy.org` fallback on rate-limit, and `.tar.gz` archive extraction via Windows' built-in `tar.exe` as a last resort) into a staging folder, updates the project files, re-runs setup to pick up any new dependencies, and opens the GitHub page when done.
 - Updates preserve `config.toml`, `runtime\`, logs, and the existing `.venv\` while replacing application files. A silent setup run recreates `.venv\` to ensure installed dependencies match the current release; generated daily state and launchers remain under `runtime\`.
 
 You can also trigger the same flow yourself at any time:

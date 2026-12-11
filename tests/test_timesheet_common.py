@@ -257,18 +257,111 @@ $res = Sync-RepositoryFromBlobs -ProjectRoot $env:TEST_PROJ -StagingDir $env:TES
                 parsed["Calls"],
             )
 
-    def test_readme_one_liner_parses_cleanly(self):
+    def test_powershell_falls_back_to_tar_gz_as_last_resort(self):
+        ps_test = rf"""
+$ErrorActionPreference = 'Stop'
+$ast = [System.Management.Automation.Language.Parser]::ParseFile(
+    '{REPO_ROOT / "setup.ps1"}', [ref]$null, [ref]$null
+)
+$installErrors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile(
+    '{REPO_ROOT / "install.ps1"}', [ref]$null, [ref]$installErrors
+)
+if ($installErrors.Count -gt 0) {{ throw "install.ps1 parse errors: $installErrors" }}
+
+$syncAst = $ast.FindAll({{
+    param($n)
+    $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Sync-RepositoryFromBlobs'
+}}, $false) | Select-Object -First 1
+Invoke-Expression $syncAst.Extent.Text
+
+$tarExe = Join-Path $env:SystemRoot 'System32\tar.exe'
+$tarSrcRoot = Join-Path $env:TEST_ROOT 'tar_src'
+$wrappedDir = Join-Path $tarSrcRoot 'SilentSheet-Ultimatix-home\src'
+New-Item -ItemType Directory -Path $wrappedDir -Force | Out-Null
+[System.IO.File]::WriteAllText((Join-Path $tarSrcRoot 'SilentSheet-Ultimatix-home\.gitignore'), "*.pyc`n")
+[System.IO.File]::WriteAllText((Join-Path $wrappedDir 'app.py'), "print('from tar.gz')`n")
+$builtTar = Join-Path $env:TEST_ROOT 'sample.tar.gz'
+& $tarExe -czf $builtTar -C $tarSrcRoot 'SilentSheet-Ultimatix-home'
+
+$apiCalls = [System.Collections.Generic.List[string]]::new()
+$tarCalls = [System.Collections.Generic.List[string]]::new()
+
+$failingBlobGetter = {{
+    param($url, $headers)
+    $apiCalls.Add($url)
+    throw 'API rate limit exceeded'
+}}
+
+$tarDownloader = {{
+    param($url, $outFile, $headers)
+    $tarCalls.Add($url)
+    if ($url -eq 'https://gh-proxy.org/https://github.com/test/repo/archive/refs/heads/home.tar.gz') {{
+        Copy-Item -LiteralPath $builtTar -Destination $outFile -Force
+        return
+    }}
+    throw "Simulated failure for $url"
+}}
+
+$projDir = Join-Path $env:TEST_ROOT 'proj'
+$stageDir = Join-Path $env:TEST_ROOT 'stage'
+New-Item -ItemType Directory -Path $projDir -Force | Out-Null
+
+$res = Sync-RepositoryFromBlobs `
+    -ProjectRoot $projDir `
+    -StagingDir $stageDir `
+    -Repo 'test/repo' `
+    -Branch 'home' `
+    -HttpGetter $failingBlobGetter `
+    -TarballDownloader $tarDownloader
+
+@{{
+    Res = $res
+    ApiCalls = @($apiCalls)
+    TarCalls = @($tarCalls)
+}} | ConvertTo-Json -Depth 5
+"""
+        with TemporaryDirectory() as directory:
+            env = dict(**__import__("os").environ, TEST_ROOT=directory)
+            completed = subprocess.run(
+                ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", ps_test],
+                capture_output=True,
+                text=True,
+                env=env,
+                check=True,
+            )
+            parsed = json.loads(completed.stdout)
+            res = parsed["Res"]
+            self.assertTrue(res["Success"])
+            self.assertTrue(res["UsedTarball"])
+            self.assertTrue(res["UsedProxy"])
+            self.assertEqual(res["TotalFiles"], 2)
+            self.assertEqual(
+                parsed["TarCalls"],
+                [
+                    "https://github.com/test/repo/archive/refs/heads/home.tar.gz",
+                    "https://codeload.github.com/test/repo/tar.gz/refs/heads/home",
+                    "https://api.github.com/repos/test/repo/tarball/home",
+                    "https://gh-proxy.org/https://github.com/test/repo/archive/refs/heads/home.tar.gz",
+                ],
+            )
+            stage = Path(directory) / "stage"
+            self.assertEqual((stage / ".gitignore").read_text(encoding="utf-8"), "*.pyc\n")
+            self.assertEqual((stage / "src" / "app.py").read_text(encoding="utf-8"), "print('from tar.gz')\n")
+
+    def test_readme_one_liners_parse_cleanly(self):
         readme_text = (REPO_ROOT / "Readme.md").read_text(encoding="utf-8")
-        match = re.search(
-            r"## Quick Install.*?```powershell\s*\n([^\n]+)\n```",
-            readme_text,
-            re.DOTALL,
-        )
-        self.assertIsNotNone(match, "Quick Install command block missing in Readme.md")
-        one_liner = match.group(1).strip()
+        quick_install = readme_text.split("## Quick Install", 1)[1].split("### ", 1)[0]
+        commands = [
+            m.strip()
+            for m in re.findall(r"```powershell\s*\n([^\n]+)\n```", quick_install)
+        ]
         self.assertEqual(
-            one_liner,
-            'powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/zpratikpathak/SilentSheet-Ultimatix/home/install.ps1 | iex"',
+            commands,
+            [
+                'powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/zpratikpathak/SilentSheet-Ultimatix/home/install.ps1 | iex"',
+                'powershell -ExecutionPolicy Bypass -c "irm https://gh-proxy.org/https://raw.githubusercontent.com/zpratikpathak/SilentSheet-Ultimatix/home/install.ps1 | iex"',
+            ],
         )
 
 
