@@ -24,7 +24,7 @@ powershell -ExecutionPolicy Bypass -c "irm https://raw.githubusercontent.com/zpr
 
 That's it. The installer will:
 
-1. Download the latest SilentSheet into the current folder
+1. Download the latest SilentSheet into the current folder via the GitHub Git Blobs API (falling back to `gh-proxy.org` on rate-limit)
 2. Check prerequisites (Python, Google Chrome) and offer to install any missing via `winget`
 3. Create a virtual environment and install dependencies (`uv` is used automatically when available, otherwise `pip`)
 4. Prompt for your Employee ID, then auto-detect available tasks via EasyAuth
@@ -77,7 +77,7 @@ Removes all auto-run entries (Startup folder and Task Scheduler), config, logs, 
 
 SilentSheet checks GitHub for a newer version every time it runs. When one is available, you'll get a Windows toast titled **"SilentSheet Update Available"** with an **Update Now** button:
 
-- Click the toast (or the **Update Now** button) and SilentSheet handles the rest: it stops any running background process, downloads the latest archive into a temp folder, overwrites the project files, re-runs setup to pick up any new dependencies, and opens the GitHub page when done.
+- Click the toast (or the **Update Now** button) and SilentSheet handles the rest: it stops any running background process, fetches changed files via the GitHub Git Blobs API (with `gh-proxy.org` fallback on rate-limit) into a staging folder, updates the project files, re-runs setup to pick up any new dependencies, and opens the GitHub page when done.
 - Updates preserve `config.toml`, `runtime\`, logs, and the existing `.venv\` while replacing application files. A silent setup run recreates `.venv\` to ensure installed dependencies match the current release; generated daily state and launchers remain under `runtime\`.
 
 You can also trigger the same flow yourself at any time:

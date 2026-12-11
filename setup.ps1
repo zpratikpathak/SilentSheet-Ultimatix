@@ -5,9 +5,214 @@ param(
 )
 
 # Treat Install and Update as the same internal "bootstrap" mode (download
-# the latest archive, extract over the project root, then run normal setup).
+# the latest repository files via GitHub Git Blobs API with gh-proxy.org
+# fallback on rate-limit, apply over the project root, then run normal setup).
 # The two flags only differ in the banner text shown to the user.
 $bootstrapMode = $Update -or $Install
+
+function Sync-RepositoryFromBlobs {
+    param(
+        [Parameter(Mandatory = $true)][string]$ProjectRoot,
+        [Parameter(Mandatory = $true)][string]$StagingDir,
+        [string]$Repo = 'zpratikpathak/SilentSheet-Ultimatix',
+        [string]$Branch = 'home',
+        [string]$ApiBaseUrl = 'https://api.github.com',
+        [string]$ProxyPrefix = 'https://gh-proxy.org/',
+        [scriptblock]$HttpGetter = $null
+    )
+
+    $ProgressPreference = 'SilentlyContinue'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
+    $headers = @{
+        'User-Agent' = 'SilentSheet-Updater'
+        'Accept'     = 'application/vnd.github+json'
+    }
+    $state = @{ UseProxy = $false }
+
+    function Get-GitBlobSha1 {
+        param([byte[]]$Bytes)
+        if ($null -eq $Bytes) { $Bytes = [byte[]]::new(0) }
+        $header = [System.Text.Encoding]::ASCII.GetBytes("blob $($Bytes.Length)`0")
+        $sha1 = [System.Security.Cryptography.SHA1]::Create()
+        try {
+            $null = $sha1.TransformBlock($header, 0, $header.Length, $null, 0)
+            $null = $sha1.TransformFinalBlock($Bytes, 0, $Bytes.Length)
+            return ([System.BitConverter]::ToString($sha1.Hash) -replace '-', '').ToLowerInvariant()
+        } finally {
+            $sha1.Dispose()
+        }
+    }
+
+    function Test-RateLimitFailure {
+        param($ErrorRecord)
+        $statusCode = $null
+        if ($null -ne $ErrorRecord.Exception -and $null -ne $ErrorRecord.Exception.Response) {
+            try {
+                $statusCode = [int]$ErrorRecord.Exception.Response.StatusCode
+            } catch { }
+        }
+        if ($statusCode -in @(403, 429)) {
+            return $true
+        }
+        $errMsg = "$($ErrorRecord.Exception.Message) $(if ($ErrorRecord.ErrorDetails) { $ErrorRecord.ErrorDetails.Message })"
+        return ($errMsg -match 'rate limit|secondary rate limit|too many requests')
+    }
+
+    function Invoke-RawUrl {
+        param([string]$Url)
+        if ($null -ne $HttpGetter) {
+            $mockResp = & $HttpGetter $Url $headers
+            $remaining = $null
+            if ($mockResp -is [hashtable] -and $mockResp.ContainsKey('Content')) {
+                $remaining = $mockResp['Remaining']
+                $content = $mockResp['Content']
+            } else {
+                $content = $mockResp
+            }
+            $parsed = if ($content -is [string]) { $content | ConvertFrom-Json } else { $content }
+            return @{ Data = $parsed; Remaining = $remaining }
+        }
+
+        $resp = Invoke-WebRequest -Uri $Url -Headers $headers -UseBasicParsing -ErrorAction Stop
+        $remaining = $null
+        if ($resp.Headers) {
+            $remaining = $resp.Headers['X-RateLimit-Remaining'] | Select-Object -First 1
+        }
+        $jsonText = if ($null -ne $resp.RawContentStream) {
+            [System.Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray())
+        } else {
+            [string]$resp.Content
+        }
+        return @{ Data = ($jsonText | ConvertFrom-Json); Remaining = $remaining }
+    }
+
+    function Invoke-GitHubGitApi {
+        param([string]$Endpoint)
+
+        $directUrl = "$($ApiBaseUrl.TrimEnd('/'))/repos/$Repo/git/$Endpoint"
+        $proxyUrl  = "$ProxyPrefix$directUrl"
+
+        if (-not $state.UseProxy) {
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                try {
+                    $result = Invoke-RawUrl -Url $directUrl
+                    if ("$($result.Remaining)" -eq '0') {
+                        $state.UseProxy = $true
+                    }
+                    return $result.Data
+                } catch {
+                    if (Test-RateLimitFailure -ErrorRecord $_) {
+                        $state.UseProxy = $true
+                        break
+                    }
+                    if ($attempt -ge 3) {
+                        throw
+                    }
+                    Start-Sleep -Seconds $attempt
+                }
+            }
+        }
+
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                $proxyResult = Invoke-RawUrl -Url $proxyUrl
+                return $proxyResult.Data
+            } catch {
+                if ($attempt -ge 3) {
+                    throw
+                }
+                Start-Sleep -Seconds $attempt
+            }
+        }
+    }
+
+    $treeData = Invoke-GitHubGitApi -Endpoint "trees/${Branch}?recursive=1"
+    if ($null -eq $treeData -or $null -eq $treeData.tree) {
+        throw "GitHub Git Trees API returned an empty or invalid tree response."
+    }
+    if ($treeData.truncated -eq $true) {
+        throw "GitHub Git Trees API returned a truncated tree response."
+    }
+
+    $blobEntries = @($treeData.tree | Where-Object { $_.type -eq 'blob' })
+    if ($blobEntries.Count -eq 0) {
+        throw "GitHub tree '$Branch' contained no files."
+    }
+
+    if (Test-Path -LiteralPath $StagingDir) {
+        Remove-Item -LiteralPath $StagingDir -Recurse -Force -ErrorAction Stop
+    }
+    New-Item -ItemType Directory -Path $StagingDir -Force | Out-Null
+
+    $stagingRootFull = [System.IO.Path]::GetFullPath($StagingDir).TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
+    $downloadedCount = 0
+    $reusedCount     = 0
+
+    foreach ($entry in $blobEntries) {
+        $rawPath = [string]$entry.path
+        if ([string]::IsNullOrWhiteSpace($rawPath) -or $rawPath.StartsWith('/') -or $rawPath.StartsWith('\') -or $rawPath.Contains(':')) {
+            throw "Unsafe path '$rawPath' in remote tree."
+        }
+        $segments = $rawPath -split '[/\\]'
+        if (($segments -contains '') -or ($segments -contains '.') -or ($segments -contains '..') -or ($segments[0] -eq '.git')) {
+            throw "Unsafe path '$rawPath' in remote tree."
+        }
+
+        $relPath  = $segments -join [System.IO.Path]::DirectorySeparatorChar
+        $destPath = [System.IO.Path]::GetFullPath((Join-Path $StagingDir $relPath))
+        if (-not $destPath.StartsWith($stagingRootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Resolved staging path escaped staging root: '$rawPath'."
+        }
+
+        $destParent = Split-Path -Parent $destPath
+        if (-not (Test-Path -LiteralPath $destParent)) {
+            New-Item -ItemType Directory -Path $destParent -Force | Out-Null
+        }
+
+        $expectedSha = ([string]$entry.sha).ToLowerInvariant()
+        if ($expectedSha -notmatch '^[0-9a-f]{40}$') {
+            throw "Invalid blob SHA '$($entry.sha)' for '$rawPath'."
+        }
+
+        $localPath = Join-Path $ProjectRoot $relPath
+        if (Test-Path -LiteralPath $localPath -PathType Leaf) {
+            try {
+                $localBytes = [System.IO.File]::ReadAllBytes($localPath)
+                if ((Get-GitBlobSha1 -Bytes $localBytes) -eq $expectedSha) {
+                    [System.IO.File]::WriteAllBytes($destPath, $localBytes)
+                    $reusedCount++
+                    continue
+                }
+            } catch {
+                # Fall through to network download if local file couldn't be read.
+            }
+        }
+
+        $blobData = Invoke-GitHubGitApi -Endpoint "blobs/$expectedSha"
+        if ($null -eq $blobData -or $blobData.encoding -ne 'base64' -or $null -eq $blobData.content) {
+            throw "Unexpected blob response for '$rawPath' (sha=$expectedSha)."
+        }
+
+        $bytes = [System.Convert]::FromBase64String(($blobData.content -replace '\s', ''))
+        $actualSha = Get-GitBlobSha1 -Bytes $bytes
+        if ($actualSha -ne $expectedSha) {
+            throw "Blob SHA mismatch for '$rawPath': expected $expectedSha, got $actualSha."
+        }
+
+        [System.IO.File]::WriteAllBytes($destPath, $bytes)
+        $downloadedCount++
+    }
+
+    return @{
+        Success    = $true
+        TotalFiles = $blobEntries.Count
+        Downloaded = $downloadedCount
+        Reused     = $reusedCount
+        UsedProxy  = [bool]$state.UseProxy
+        Error      = $null
+    }
+}
 
 function Select-Option {
     param(
@@ -236,8 +441,6 @@ if ($bootstrapMode) {
     # script is invoked from a different cwd. Falls back to $PWD only if
     # $PSScriptRoot isn't set (e.g. piped via stdin).
     $projectRoot = if ($PSScriptRoot) { $PSScriptRoot } else { $PWD.Path }
-    $zipUrl  = "https://github.com/zpratikpathak/SilentSheet-Ultimatix/archive/refs/heads/home.zip"
-    $tmpZip  = Join-Path $env:TEMP "silentsheet_update.zip"
     $tmpDir  = Join-Path $env:TEMP "silentsheet_update"
 
     # Step 1: Stop any running SilentSheet processes so we can overwrite locked
@@ -264,80 +467,55 @@ if ($bootstrapMode) {
         Write-Host " [!] Could not enumerate processes: $_" -ForegroundColor Yellow
     }
 
-    # Step 2: Download the latest archive from GitHub
-    Write-Host " Downloading latest release from GitHub..." -ForegroundColor Cyan
-    if (Test-Path $tmpZip) { Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue }
+    # Step 2: Fetch repository files via GitHub Git Blobs API (with gh-proxy.org fallback on rate-limit)
+    Write-Host " Fetching latest files from GitHub via Git Blobs API..." -ForegroundColor Cyan
     if (Test-Path $tmpDir) { Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
 
+    $syncFnDef = ${function:Sync-RepositoryFromBlobs}.ToString()
     $downloadJob = Start-Job -ScriptBlock {
-        param($url, $out)
+        param($fnDef, $projRoot, $stagingDir)
         try {
-            $ProgressPreference = 'SilentlyContinue'
-            Invoke-WebRequest -Uri $url -OutFile $out -UseBasicParsing -ErrorAction Stop
-            return @{ Success = $true; Error = $null }
+            ${function:Sync-RepositoryFromBlobs} = [ScriptBlock]::Create($fnDef)
+            return (Sync-RepositoryFromBlobs -ProjectRoot $projRoot -StagingDir $stagingDir)
         } catch {
             return @{ Success = $false; Error = $_.Exception.Message }
         }
-    } -ArgumentList $zipUrl, $tmpZip
+    } -ArgumentList $syncFnDef, $projectRoot, $tmpDir
 
     [System.Console]::CursorVisible = $false
     $spinner = @('-', '\', '|', '/')
     $spinIdx = 0
     while ($downloadJob.State -eq 'Running') {
-        Write-Host "`r  [$($spinner[$spinIdx % 4])] Downloading update package..." -NoNewline -ForegroundColor Cyan
+        Write-Host "`r  [$($spinner[$spinIdx % 4])] Downloading repository blobs..." -NoNewline -ForegroundColor Cyan
         $spinIdx++
         Start-Sleep -Milliseconds 100
     }
     Write-Host "`r                                                            `r" -NoNewline
     [System.Console]::CursorVisible = $true
 
-    $downloadResult = Receive-Job -Job $downloadJob
+    $downloadResult = Receive-Job -Job $downloadJob |
+        Where-Object { $_ -is [hashtable] -and $_.ContainsKey('Success') } |
+        Select-Object -Last 1
     Remove-Job -Job $downloadJob
 
-    if (-not $downloadResult.Success -or -not (Test-Path $tmpZip)) {
-        Write-ErrorReport -Context "Downloading update package" `
-            -Message "Failed to download the update archive from GitHub." `
-            -Details $downloadResult.Error
+    if (-not $downloadResult -or -not $downloadResult.Success -or -not (Test-Path $tmpDir)) {
+        $errDetail = if ($downloadResult -and $downloadResult.Error) { $downloadResult.Error } else { "Unknown blob download failure." }
+        Write-ErrorReport -Context "Downloading repository blobs" `
+            -Message "Failed to download repository files via GitHub Git Blobs API." `
+            -Details $errDetail
         Write-Host " [X] Couldn't download the update. See logs folder for details." -ForegroundColor Red
         Write-Host "     Check your internet connection and try again." -ForegroundColor DarkGray
-        Read-Host "Press Enter to exit"
-        exit 1
-    }
-    Write-Host " [+] Update package downloaded." -ForegroundColor Green
-
-    # Step 3: Extract the archive to a temp folder
-    Write-Host " Extracting update package..." -ForegroundColor Cyan
-    try {
-        Expand-Archive -Path $tmpZip -DestinationPath $tmpDir -Force -ErrorAction Stop
-    } catch {
-        Write-ErrorReport -Context "Extracting update package" `
-            -Message "Failed to extract the downloaded update archive." `
-            -Details "$_"
-        Write-Host " [X] Couldn't extract the update. See logs folder for details." -ForegroundColor Red
-        Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
-        Read-Host "Press Enter to exit"
-        exit 1
-    }
-
-    # GitHub archives wrap everything in a single top-level folder
-    # (e.g. SilentSheet-Ultimatix-home). Locate it.
-    $extractedRoot = Get-ChildItem -Path $tmpDir -Directory | Select-Object -First 1
-    if (-not $extractedRoot) {
-        Write-ErrorReport -Context "Extracting update package" `
-            -Message "The downloaded update archive did not contain the expected top-level folder." `
-            -Details "Inspected: $tmpDir"
-        Write-Host " [X] The update package looks empty or malformed. See logs folder for details." -ForegroundColor Red
-        Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
         Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         Read-Host "Press Enter to exit"
         exit 1
     }
-    Write-Host " [+] Update package extracted." -ForegroundColor Green
+    $proxyNote = if ($downloadResult.UsedProxy) { " (via gh-proxy.org fallback)" } else { "" }
+    Write-Host " [+] Verified $($downloadResult.TotalFiles) file(s): $($downloadResult.Downloaded) blob(s) downloaded, $($downloadResult.Reused) unchanged$proxyNote." -ForegroundColor Green
 
-    # Step 4: Backup current project before modifying anything.
+    # Step 3: Backup current project before modifying anything.
     $backupDir = Join-Path $projectRoot "backup"
     $backupZip = Join-Path $backupDir "silentsheet_backup.zip"
-    $preserveNames = @('config.toml', 'runtime', 'logs', '.venv', 'backup', '.vscode', '.idea')
+    $preserveNames = @('config.toml', 'runtime', 'logs', '.venv', 'backup', '.vscode', '.idea', '.git', '_silentsheet_installer.ps1')
     try {
         if (-not (Test-Path $backupDir)) {
             New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
@@ -354,7 +532,7 @@ if ($bootstrapMode) {
             if (Test-Path $backupStaging) { Remove-Item $backupStaging -Recurse -Force }
             New-Item -ItemType Directory -Path $backupStaging -Force | Out-Null
             foreach ($item in $itemsToBackup) {
-                Copy-Item -Path $item.FullName -Destination $backupStaging -Recurse -Force -ErrorAction SilentlyContinue
+                Copy-Item -LiteralPath $item.FullName -Destination $backupStaging -Recurse -Force -ErrorAction SilentlyContinue
             }
             Compress-Archive -Path (Join-Path $backupStaging "*") -DestinationPath $backupZip -Force -ErrorAction Stop
             Remove-Item $backupStaging -Recurse -Force -ErrorAction SilentlyContinue
@@ -366,16 +544,18 @@ if ($bootstrapMode) {
         Write-Host " [!] Backup failed: $_. Continuing anyway." -ForegroundColor Yellow
     }
 
-    # Step 5: Clean-delete old project files (preserve user-state), then move new files in.
+    # Step 4: Clean-delete old project files (preserve user-state), then move new files in.
     Write-Host " Applying update files..." -ForegroundColor Cyan
     try {
         $itemsToDelete = Get-ChildItem -Path $projectRoot -Force | Where-Object {
             $preserveNames -notcontains $_.Name
         }
         foreach ($item in $itemsToDelete) {
-            Remove-Item -Path $item.FullName -Recurse -Force -ErrorAction Stop
+            Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop
         }
-        Copy-Item -Path (Join-Path $extractedRoot.FullName "*") -Destination $projectRoot -Recurse -Force -ErrorAction Stop
+        foreach ($stagedItem in (Get-ChildItem -LiteralPath $tmpDir -Force)) {
+            Copy-Item -LiteralPath $stagedItem.FullName -Destination $projectRoot -Recurse -Force -ErrorAction Stop
+        }
     } catch {
         Write-ErrorReport -Context "Applying update files" `
             -Message "Failed to apply the update to the project root." `
@@ -392,18 +572,16 @@ if ($bootstrapMode) {
         } else {
             Write-Host " [!] No backup zip found to restore from." -ForegroundColor Yellow
         }
-        Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
         Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
         Read-Host "Press Enter to exit"
         exit 1
     }
     Write-Host " [+] Files updated successfully." -ForegroundColor Green
 
-    # Step 6: Cleanup
-    Remove-Item $tmpZip -Force -ErrorAction SilentlyContinue
+    # Step 5: Cleanup
     Remove-Item $tmpDir -Recurse -Force -ErrorAction SilentlyContinue
 
-    # Step 7: One-shot migration from the pre-tidy layout (everything at root).
+    # Step 6: One-shot migration from the pre-tidy layout (everything at root).
     # If the user is upgrading from a version that kept generated state files
     # at the project root, move them into runtime/ so the new code finds them.
     $legacyRuntimeFiles = @(

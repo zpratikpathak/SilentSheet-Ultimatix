@@ -14,7 +14,6 @@ import time
 import tomllib
 from datetime import date
 from pathlib import Path
-from urllib.request import urlopen
 
 try:
     import winreg
@@ -51,6 +50,7 @@ from timesheet_common import (  # noqa: E402
     DEFAULT_EFFORT,
     DEFAULT_TASK_NAME,
     NETWORK_TIMEOUT,
+    fetch_github_blob_file,
     is_marked,
     mark,
 )
@@ -72,10 +72,6 @@ CHARGE_TYPE = _config.get("timesheet", {}).get("charge_type", DEFAULT_CHARGE_TYP
 PYPROJECT_FILE = SCRIPT_DIR / "pyproject.toml"
 with open(PYPROJECT_FILE, "rb") as _pf:
     LOCAL_VERSION = tomllib.load(_pf)["project"]["version"]
-GITHUB_PYPROJECT_URL = (
-    "https://raw.githubusercontent.com/"
-    "zpratikpathak/SilentSheet-Ultimatix/home/pyproject.toml"
-)
 
 LOG_FILE = LOGS_DIR / "silentsheet.log"
 logger = logging.getLogger("silentsheet")
@@ -90,12 +86,12 @@ logger.addHandler(_file_handler)
 
 
 def check_for_update() -> None:
-    """Fetch the remote pyproject.toml from GitHub and notify if a newer version exists."""
+    """Fetch the remote pyproject.toml via Git Blobs API and notify if a newer version exists."""
     last_err = None
     for attempt in range(1, 4):
         try:
-            with urlopen(GITHUB_PYPROJECT_URL, timeout=10) as resp:
-                remote_config = tomllib.loads(resp.read().decode())
+            remote_bytes = fetch_github_blob_file("pyproject.toml", timeout=10)
+            remote_config = tomllib.loads(remote_bytes.decode("utf-8"))
             remote_version = remote_config["project"]["version"]
             if remote_version != LOCAL_VERSION:
                 _register_protocol()
