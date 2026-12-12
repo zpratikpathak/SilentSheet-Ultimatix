@@ -4,6 +4,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 import sys
 import unittest
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -128,6 +129,48 @@ class BrowserSessionTests(unittest.TestCase):
         browser_session._navigate_with_retries(driver, "https://example.test", sleep)
         self.assertEqual(driver.get.call_count, 2)
         sleep.assert_called_once_with(5)
+
+    def test_bundled_auth_images_cover_both_themes_and_all_numbers(self):
+        archive_path = (
+            Path(__file__).resolve().parents[1] / "assets" / "easyauth-images.zip"
+        )
+        with zipfile.ZipFile(archive_path) as archive:
+            for theme in ("light", "dark"):
+                images = [
+                    archive.read(f"{theme}/{number:02d}.png") for number in range(100)
+                ]
+                self.assertEqual(len(set(images)), 100)
+                self.assertTrue(
+                    all(image.startswith(b"\x89PNG\r\n\x1a\n") for image in images)
+                )
+            self.assertNotEqual(archive.read("light/00.png"), archive.read("dark/00.png"))
+
+    def test_auth_image_selection_preserves_leading_zero_and_theme(self):
+        with TemporaryDirectory() as directory:
+            with patch.object(
+                browser_session.tempfile, "gettempdir", return_value=directory
+            ):
+                for number, dark in (("00", False), ("00", True), ("99", True)):
+                    with patch.object(
+                        browser_session, "is_dark_mode_enabled", return_value=dark
+                    ):
+                        image = browser_session.create_auth_number_image(number)
+                    theme = "dark" if dark else "light"
+                    self.assertEqual(image.name, f"silentsheet_easyauth_{theme}_{number}.png")
+                    archive_path = (
+                        Path(__file__).resolve().parents[1]
+                        / "assets"
+                        / "easyauth-images.zip"
+                    )
+                    with zipfile.ZipFile(archive_path) as archive:
+                        self.assertEqual(
+                            image.read_bytes(), archive.read(f"{theme}/{number}.png")
+                        )
+
+    def test_auth_image_rejects_invalid_numbers(self):
+        for value in ("0", "100", "../00", "１２", "a0"):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                browser_session.create_auth_number_image(value)
 
 
 if __name__ == "__main__":

@@ -21,7 +21,7 @@ from notification import notify, set_default_icon
 from timesheet_common import CHARGE_TYPE_COLUMNS
 
 PROJECT_DIR = Path(__file__).resolve().parent.parent
-set_default_icon(PROJECT_DIR / "favicon.ico")
+set_default_icon(PROJECT_DIR / "assets" / "favicon.png")
 
 
 def scrape_tasks(driver, wait) -> list[dict[str, str]]:

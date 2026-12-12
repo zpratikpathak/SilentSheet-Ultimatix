@@ -6,11 +6,11 @@ import logging
 import subprocess
 import tempfile
 import time
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from PIL import Image, ImageDraw, ImageFont
 from selenium import webdriver
 from selenium.common.exceptions import TimeoutException
 from selenium.webdriver.chrome.options import Options as ChromeOptions
@@ -172,44 +172,18 @@ def is_dark_mode_enabled() -> bool:
 
 
 def create_auth_number_image(auth_number: str) -> Path:
-    image_path = Path(tempfile.gettempdir()) / f"silentsheet_easyauth_{auth_number}.png"
-    size = 512
-    dark = is_dark_mode_enabled()
-    image = Image.new("RGB", (size, size), "#000000" if dark else "#FFFFFF")
-    draw = ImageDraw.Draw(image)
-    draw.rounded_rectangle(
-        [22, 22, size - 22, size - 22],
-        radius=42,
-        fill="#1E1E1E" if dark else "#F5F7FA",
-        outline="#3A3A3A" if dark else "#D5DBE3",
-        width=4,
+    if len(auth_number) != 2 or not all("0" <= digit <= "9" for digit in auth_number):
+        raise ValueError(f"Expected a two-digit EasyAuth number, got {auth_number!r}")
+    theme = "dark" if is_dark_mode_enabled() else "light"
+    archive_path = (
+        Path(__file__).resolve().parent.parent / "assets" / "easyauth-images.zip"
     )
-    text = " ".join(str(auth_number))
-    font = ImageFont.load_default()
-    for font_size in range(300, 60, -8):
-        loaded_font = None
-        for candidate in (
-            Path("C:/Windows/Fonts/seguisb.ttf"),
-            Path("C:/Windows/Fonts/arialbd.ttf"),
-            Path("C:/Windows/Fonts/tahomabd.ttf"),
-        ):
-            if candidate.exists():
-                loaded_font = ImageFont.truetype(str(candidate), font_size)
-                break
-        if loaded_font is None:
-            break
-        left, top, right, bottom = draw.textbbox((0, 0), text, font=loaded_font)
-        if right - left <= size * 0.78 and bottom - top <= size * 0.50:
-            font = loaded_font
-            break
-    left, top, right, bottom = draw.textbbox((0, 0), text, font=font)
-    draw.text(
-        ((size - (right - left)) // 2 - left, (size - (bottom - top)) // 2 - top),
-        text,
-        fill="#F4F4F4" if dark else "#111827",
-        font=font,
+    with zipfile.ZipFile(archive_path) as archive:
+        image_data = archive.read(f"{theme}/{auth_number}.png")
+    image_path = (
+        Path(tempfile.gettempdir()) / f"silentsheet_easyauth_{theme}_{auth_number}.png"
     )
-    image.save(image_path)
+    image_path.write_bytes(image_data)
     return image_path
 
 
@@ -310,8 +284,9 @@ def authenticate_and_open_timesheet(
             auth_image = create_auth_number_image(auth_number)
         except Exception as image_error:
             auth_image = None
+            print(f"Could not load EasyAuth image: {image_error}")
             if logger:
-                logger.error("Could not create EasyAuth image: %s", image_error)
+                logger.error("Could not load EasyAuth image: %s", image_error)
         action_label, action_launch = notification_action or (None, None)
         toast = notify(
             f"EasyAuth: {auth_number}",

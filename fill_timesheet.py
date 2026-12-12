@@ -59,7 +59,7 @@ PROTOCOL_NAME = "silentsheet"
 
 STATE_FILE = RUNTIME_DIR / ".silentsheet_state.json"
 CONFIG_FILE = SCRIPT_DIR / "config.toml"
-APP_ICON_FILE = SCRIPT_DIR / "favicon.ico"
+APP_ICON_FILE = SCRIPT_DIR / "assets" / "favicon.png"
 set_default_icon(APP_ICON_FILE)
 
 # Load config

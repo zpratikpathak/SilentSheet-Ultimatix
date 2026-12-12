@@ -60,6 +60,8 @@ uv run python fill_timesheet.py
 
 The task scraper is a non-interactive protocol command: `python src\scrape_tasks.py <employee-id>`. It emits one `SCRAPE_RESULT:<json>` line. Use the **Update Task** action in a SilentSheet notification for the interactive picker; it updates `config.toml` and retries SilentSheet in the background.
 
+Notification images are bundled in `assets\`: the app icon is a PNG, and the EasyAuth image archive contains light and dark images for numbers `00` through `99`. Pillow is not required at runtime.
+
 ### Auto-Run Management
 
 ```powershell

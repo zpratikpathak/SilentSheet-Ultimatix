@@ -6,7 +6,6 @@ for programmatic dismiss — the main reason for migrating away from winotify.
 
 from __future__ import annotations
 
-import tempfile
 from pathlib import Path
 
 from windows_toasts import (
@@ -17,7 +16,6 @@ from windows_toasts import (
     ToastDuration,
     ToastImagePosition,
 )
-from PIL import Image
 
 __all__ = [
     "notify",
@@ -66,28 +64,10 @@ def set_default_icon(icon_path: Path) -> None:
     _default_icon = icon_path
 
 
-def _ico_to_png(ico_path: Path) -> Path:
-    """Convert an ICO file to PNG so toast notifications render it at full size."""
-    png_path = Path(tempfile.gettempdir()) / f"{ico_path.stem}.png"
-    if png_path.exists() and png_path.stat().st_mtime >= ico_path.stat().st_mtime:
-        return png_path
-    img = Image.open(ico_path)
-    largest = max(img.info.get("sizes", [(img.width, img.height)]))
-    img.size = largest
-    img = img.resize(largest, Image.LANCZOS)
-    img.save(png_path, format="PNG")
-    return png_path
-
-
 def _resolve_icon(icon_path: Path | None) -> Path | None:
-    """Resolve an icon path, converting ICO to PNG if needed."""
+    """Resolve an icon path if it exists."""
     if icon_path is None or not icon_path.exists():
         return None
-    if icon_path.suffix.lower() == ".ico":
-        try:
-            return _ico_to_png(icon_path)
-        except Exception:
-            return icon_path.resolve()
     return icon_path.resolve()
 
 
