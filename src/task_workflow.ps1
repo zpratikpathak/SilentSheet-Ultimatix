@@ -53,6 +53,7 @@ function Invoke-TimesheetTaskScrape {
     )
 
     $job = $null
+    $spinnerStarted = $false
     $originalCursorVisible = [System.Console]::CursorVisible
     try {
         $job = Start-Job -ScriptBlock {
@@ -64,12 +65,18 @@ function Invoke-TimesheetTaskScrape {
         [System.Console]::CursorVisible = $false
         $spinner = @('-', '\', '|', '/')
         $spinIndex = 0
+        $escape = [char]27
         while ($job.State -eq 'Running') {
-            Write-Host "`r  [$($spinner[$spinIndex % 4])] Fetching tasks from timesheet..." -NoNewline -ForegroundColor Cyan
+            $spinnerStarted = $true
+            $frame = $spinner[$spinIndex % $spinner.Count]
+            Write-Host "`r$escape[2K  [$frame] Fetching tasks from timesheet..." -NoNewline -ForegroundColor Cyan
             $spinIndex++
             Start-Sleep -Milliseconds 100
         }
-        Write-Host "`r                                                            `r" -NoNewline
+        if ($spinnerStarted) {
+            Write-Host "`r$escape[2K" -NoNewline
+            $spinnerStarted = $false
+        }
         $output = Receive-Job -Job $job
         $resultLine = ($output -split "`n") |
             Where-Object { $_ -match '^SCRAPE_RESULT:' } |
@@ -80,6 +87,9 @@ function Invoke-TimesheetTaskScrape {
         $payload = ($resultLine -replace '^SCRAPE_RESULT:', '').Trim()
         return ($payload | ConvertFrom-Json)
     } finally {
+        if ($spinnerStarted) {
+            Write-Host "`r$escape[2K" -NoNewline
+        }
         [System.Console]::CursorVisible = $originalCursorVisible
         if ($null -ne $job) {
             Remove-Job -Job $job -Force -ErrorAction SilentlyContinue

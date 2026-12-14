@@ -12,7 +12,7 @@
 
 - Windows 10/11
 - Python 3.12+
-- Google Chrome
+- Google Chrome or Microsoft Edge (setup offers to install Chrome via `winget` if neither is installed)
 
 ## Quick Install
 
@@ -31,9 +31,9 @@ powershell -ExecutionPolicy Bypass -c "irm https://gh-proxy.org/https://raw.gith
 That's it. The installer will:
 
 1. Download the latest SilentSheet into the current folder via the GitHub Git Blobs API (falling back to `gh-proxy.org` on rate-limit)
-2. Check prerequisites (Python, Google Chrome) and offer to install any missing via `winget`
-3. Create a virtual environment and install dependencies (`uv` is used automatically when available, otherwise `pip`)
-4. Prompt for your Employee ID, then auto-detect available tasks via EasyAuth
+2. Check prerequisites (Python and Chrome or Edge) and offer to install any missing via `winget`. If Chrome is absent, use Edge and save `runtime\.prefer_edge` so future runs keep using Edge
+3. Create a virtual environment and install dependencies (`uv` is used automatically when available, otherwise `pip`). An existing uv environment is replaced without a confirmation prompt
+4. Show a yellow notice above the Employee ID prompt explaining that first-time setup can take a few minutes, then auto-detect available tasks via EasyAuth
 5. Pick an auto-run mode: **Windows Startup** (for daily restart users) or **Windows Login** (for sleep / lid-close users)
 6. Open the GitHub page when finished
 
@@ -100,7 +100,7 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1 -Update
 1. Waits for internet connectivity
 2. Checks if the timesheet was already filled today — exits early if so
 3. Checks GitHub for a newer version and shows an **Update Now** toast if one exists
-4. Opens the Ultimatix timesheet portal in Chrome
+4. Opens the Ultimatix timesheet portal in Chrome (or Edge when the saved Edge preference is present)
 5. Enters your Employee ID and initiates EasyAuth login
 6. Shows a toast notification with the EasyAuth number to approve on your phone
 7. Finds your configured task, fills 9 hours, and clicks Submit

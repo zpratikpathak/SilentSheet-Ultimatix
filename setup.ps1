@@ -470,6 +470,43 @@ function Install-PythonDependencies {
     return $false
 }
 
+function Set-SetupBrowserPreference {
+    param([Parameter(Mandatory = $true)][string]$ProjectRoot)
+
+    $chromePaths = @(
+        "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
+        "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
+    )
+    $edgePaths = @(
+        "$env:ProgramFiles\Microsoft\Edge\Application\msedge.exe",
+        "${env:ProgramFiles(x86)}\Microsoft\Edge\Application\msedge.exe",
+        "$env:LOCALAPPDATA\Microsoft\Edge\Application\msedge.exe"
+    )
+    $chromeFound = @($chromePaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count -gt 0
+    $edgeFound = @($edgePaths | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf }).Count -gt 0
+    $preferencePath = Join-Path $ProjectRoot 'runtime\.prefer_edge'
+
+    if ($edgeFound -and ((Test-Path -LiteralPath $preferencePath) -or -not $chromeFound)) {
+        New-Item -ItemType Directory -Path (Split-Path -Parent $preferencePath) -Force -ErrorAction Stop | Out-Null
+        if (-not (Test-Path -LiteralPath $preferencePath)) {
+            New-Item -ItemType File -Path $preferencePath -ErrorAction Stop | Out-Null
+        }
+        Write-Host " [+] Using Microsoft Edge. Preference saved for future runs." -ForegroundColor Green
+        return 'Edge'
+    }
+    if (Test-Path -LiteralPath $preferencePath) {
+        Remove-Item -LiteralPath $preferencePath -Force -ErrorAction Stop
+        Write-Host " [!] Saved Edge preference cleared because Microsoft Edge is no longer installed." -ForegroundColor Yellow
+    }
+    if ($chromeFound) {
+        Write-Host " [+] Google Chrome is installed." -ForegroundColor Green
+        return 'Chrome'
+    }
+    Write-Host " [!] Neither Google Chrome nor Microsoft Edge is installed." -ForegroundColor Yellow
+    return $null
+}
+
 # --- Setup Start ---
 Clear-Host
 
@@ -744,21 +781,16 @@ if ($env:PATH -notlike "*$psDir*") {
     Write-Host " [+] PowerShell is in PATH." -ForegroundColor Green
 }
 
-# Check for Google Chrome
-$chromePaths = @(
-    "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-    "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
-    "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
-)
-$chromeFound = $false
-foreach ($p in $chromePaths) {
-    if (Test-Path $p) { $chromeFound = $true; break }
+# Check Chrome first, falling back to Edge and saving the runtime preference.
+Invoke-LoadingAnimation -Message "Locating Google Chrome or Microsoft Edge" -DurationSeconds 2
+try {
+    $browser = Set-SetupBrowserPreference -ProjectRoot $PWD.Path
+} catch {
+    Write-ErrorReport -Context "Selecting browser" -Message "Could not configure the browser preference." -Details "$_"
+    Write-Host " [X] Could not configure the browser preference: $_" -ForegroundColor Red
+    exit 1
 }
-Invoke-LoadingAnimation -Message "Locating Google Chrome" -DurationSeconds 2
-if ($chromeFound) {
-    Write-Host " [+] Google Chrome is installed." -ForegroundColor Green
-} else {
-    Write-Host " [X] Google Chrome is NOT installed." -ForegroundColor Red
+if (-not $browser) {
     $missing += @{ Name = "Google Chrome"; WingetId = "Google.Chrome" }
 }
 
@@ -817,16 +849,29 @@ if ($missing.Count -gt 0) {
                 if ($LASTEXITCODE -eq 0) { $pythonOk = $true; $global:pythonCmd = "py" }
             } catch { }
         }
-        # Restart logic if prerequisites still aren't visible
-        if (-not $pythonOk -or -not $chromeFound) {
+        try {
+            $browser = Set-SetupBrowserPreference -ProjectRoot $PWD.Path
+        } catch {
+            Write-ErrorReport -Context "Selecting browser" -Message "Could not configure the browser preference." -Details "$_"
+            Write-Host " [X] Could not configure the browser preference: $_" -ForegroundColor Red
+            exit 1
+        }
+        if (-not $browser) {
+            Write-ErrorReport -Context "Checking prerequisites" -Message "No supported browser was found after installation."
+            Write-Host " [X] Google Chrome installation did not make a browser available. Install Chrome or Edge manually and re-run setup." -ForegroundColor Red
+            exit 1
+        }
+
+        # Restart logic if Python still isn't visible
+        if (-not $pythonOk) {
             Write-Host "`n [!] Environment variables need to be refreshed for the new software." -ForegroundColor Yellow
             Write-Host "     Restarting the installer in a new terminal window..." -ForegroundColor Cyan
             
             # Start a new PowerShell session running the permanent setup.ps1
-            # We use $projectRoot because we are guaranteed to be in the final directory here
-            $resumeArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$projectRoot\setup.ps1`""
+            $resumeArgs = "-NoProfile -ExecutionPolicy Bypass -File `"$(Join-Path $PWD.Path 'setup.ps1')`""
             if ($Install) { $resumeArgs += " -Install" }
             if ($Update)  { $resumeArgs += " -Update" }
+            if ($Silent)  { $resumeArgs += " -Silent" }
             
             Start-Process powershell -ArgumentList $resumeArgs
             
@@ -889,7 +934,7 @@ if ($Silent -and (Test-Path ".venv")) {
 
 if ($UseUv) {
     Write-Host " Creating virtual environment with uv..." -ForegroundColor Cyan
-    uv venv | Out-Null
+    uv venv --clear | Out-Null
     $dependenciesInstalled = Install-PythonDependencies -Manager 'uv'
 } else {
     Write-Host " Creating virtual environment with $global:pythonCmd -m venv..." -ForegroundColor Cyan
@@ -943,6 +988,7 @@ if ($Silent) {
 }
 
 if (-not $skipConfig) {
+    Write-Host "`n [i] First-time setup can take a few minutes." -ForegroundColor Yellow
     do {
         Write-Host "`n Employee ID / Username: " -NoNewline -ForegroundColor White
         $employeeId = (Read-Host).Trim()
