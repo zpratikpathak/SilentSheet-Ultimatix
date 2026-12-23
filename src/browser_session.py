@@ -8,11 +8,12 @@ import tempfile
 import time
 import zipfile
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
 from selenium import webdriver
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import NoSuchElementException, TimeoutException
 from selenium.webdriver.chrome.options import Options as ChromeOptions
 from selenium.webdriver.chrome.service import Service as ChromeService
 from selenium.webdriver.common.by import By
@@ -74,6 +75,14 @@ class AuthenticationCancelledError(Exception):
 
 class TimesheetLoadError(Exception):
     """Raised when the timesheet remains on a transient error page."""
+
+
+class TimesheetMaintenanceError(Exception):
+    """Raised when Ultimatix reports that the timesheet is under maintenance."""
+
+    def __init__(self, retry_at: datetime | None):
+        super().__init__("Ultimatix reports that the timesheet is under maintenance.")
+        self.retry_at = retry_at
 
 
 @dataclass
@@ -155,6 +164,23 @@ def is_transient_navigation_error(error: Exception) -> bool:
 def is_transient_page(driver) -> bool:
     haystack = f"{driver.title}\n{driver.page_source[:3000]}".lower()
     return any(marker in haystack for marker in TRANSIENT_PAGE_MARKERS)
+
+
+def is_maintenance_page(driver) -> bool:
+    haystack = f"{driver.title}\n{driver.page_source[:3000]}".lower()
+    return "timesheet is temporarily under maintenance" in haystack
+
+
+def maintenance_retry_time(driver) -> datetime | None:
+    try:
+        text = driver.find_element(By.ID, "to_gmt_date_time").get_attribute(
+            "textContent"
+        )
+        return datetime.strptime(text.strip(), "%a, %d %b %Y, %H:%M GMT").replace(
+            tzinfo=timezone.utc
+        )
+    except (NoSuchElementException, ValueError, AttributeError):
+        return None
 
 
 def is_dark_mode_enabled() -> bool:
@@ -256,6 +282,7 @@ def authenticate_and_open_timesheet(
     driver, browser_name = launch_browser(headless, logger)
     wait = WebDriverWait(driver, WAIT_TIMEOUT)
     toast = None
+    approved_toast = None
     try:
         print(f"Using browser: {browser_name}")
         _mask_automation(driver, logger)
@@ -322,7 +349,6 @@ def authenticate_and_open_timesheet(
         dismiss(toast)
         toast = None
         sleep(5)
-        approved_toast = None
         if show_approved_toast:
             approved_toast = notify(
                 "EasyAuth Approved",
@@ -339,15 +365,24 @@ def authenticate_and_open_timesheet(
             except Exception as error:
                 print(f"Timesheet navigation error: {str(error).splitlines()[0]}")
             sleep(3)
+            if is_maintenance_page(driver):
+                raise TimesheetMaintenanceError(maintenance_retry_time(driver))
             if not is_transient_page(driver):
                 return BrowserSession(driver, wait, browser_name, approved_toast)
             if attempt < TIMESHEET_LOAD_RETRIES:
                 sleep(5 * attempt)
         error_logger.write_report("Loading timesheet page", driver=driver)
         raise TimesheetLoadError("Timesheet failed to load after several attempts.")
-    except Exception:
+    except Exception as error:
         if toast is not None:
             dismiss(toast)
-        error_logger.write_report(error_context, driver=driver)
+        if approved_toast is not None:
+            dismiss(approved_toast)
+        report_context = (
+            "Timesheet maintenance"
+            if isinstance(error, TimesheetMaintenanceError)
+            else error_context
+        )
+        error_logger.write_report(report_context, driver=driver)
         driver.quit()
         raise

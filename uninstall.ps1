@@ -35,6 +35,7 @@ if (Test-Path $startupVbs) {
     Write-Host "[x] Removed startup VBS entry."
 }
 schtasks /delete /tn "SilentSheet" /f 2>$null | Out-Null
+schtasks /delete /tn "SilentSheet Maintenance Retry" /f 2>$null | Out-Null
 
 # Remove generated files and the runtime/ and logs/ folders.
 # Includes legacy root-level paths (from before the tidy-root refactor) so a

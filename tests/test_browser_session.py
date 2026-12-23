@@ -1,4 +1,5 @@
 from pathlib import Path
+from datetime import datetime, timezone
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -121,6 +122,80 @@ class BrowserSessionTests(unittest.TestCase):
                 SimpleNamespace(title="Timesheet", page_source="task grid")
             )
         )
+
+    def test_maintenance_page_detection(self):
+        maintenance_html = (
+            "<title>Timesheet Maintenance</title>"
+            "Sorry, Timesheet is temporarily under maintenance"
+        )
+        self.assertTrue(
+            browser_session.is_maintenance_page(
+                SimpleNamespace(
+                    title="Timesheet Maintenance", page_source=maintenance_html
+                )
+            )
+        )
+        self.assertFalse(
+            browser_session.is_maintenance_page(
+                SimpleNamespace(title="Timesheet", page_source="task grid")
+            )
+        )
+
+    def test_authentication_raises_for_maintenance_page(self):
+        driver = MagicMock()
+        driver.current_url = "https://portal.test"
+        driver.title = "Timesheet Maintenance"
+        driver.page_source = (
+            "Sorry, Timesheet is temporarily under maintenance"
+        )
+        driver.find_elements.return_value = []
+        driver.find_element.return_value.get_attribute.return_value = (
+            "Wed, 23 Dec 2026, 07:30 GMT"
+        )
+        wait = MagicMock()
+        wait.until.side_effect = [
+            MagicMock(),
+            MagicMock(),
+            SimpleNamespace(text="12"),
+        ]
+
+        def sleep(seconds):
+            if seconds == 1:
+                driver.current_url = "https://approved.test"
+
+        with (
+            patch.object(
+                browser_session, "launch_browser", return_value=(driver, "Chrome")
+            ),
+            patch.object(browser_session, "WebDriverWait", return_value=wait),
+            patch.object(browser_session, "_mask_automation"),
+            patch.object(browser_session, "_navigate_with_retries"),
+            patch.object(
+                browser_session, "_find_login_input", return_value=MagicMock()
+            ),
+            patch.object(browser_session, "create_auth_number_image", return_value=None),
+            patch.object(browser_session, "notify"),
+            patch.object(browser_session, "dismiss"),
+            patch.object(browser_session.error_logger, "write_report") as write_report,
+            self.assertRaises(browser_session.TimesheetMaintenanceError) as raised,
+        ):
+            browser_session.authenticate_and_open_timesheet(
+                "12345678",
+                headless=True,
+                approval_timeout=10,
+                sleep=sleep,
+            )
+
+        self.assertEqual(
+            raised.exception.retry_at, datetime(2026, 12, 23, 7, 30, tzinfo=timezone.utc)
+        )
+        write_report.assert_called_once_with("Timesheet maintenance", driver=driver)
+        driver.quit.assert_called_once()
+
+    def test_missing_maintenance_time_is_reported_as_unavailable(self):
+        driver = MagicMock()
+        driver.find_element.side_effect = browser_session.NoSuchElementException()
+        self.assertIsNone(browser_session.maintenance_retry_time(driver))
 
     def test_navigation_retries_only_transient_errors(self):
         driver = MagicMock()

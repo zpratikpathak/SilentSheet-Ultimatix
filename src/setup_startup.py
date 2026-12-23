@@ -5,7 +5,9 @@ import os
 import subprocess
 import sys
 import tempfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from xml.sax.saxutils import escape
 
 STARTUP_DIR = (
     Path.home() / r"AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup"
@@ -16,6 +18,9 @@ RUNTIME_DIR = PROJECT_DIR / "runtime"
 SHORTCUT_DEST = STARTUP_DIR / "launch_silentsheet.vbs"
 TASK_VBS_DEST = RUNTIME_DIR / "silentsheet_launcher.vbs"
 SCHED_TASK_NAME = "SilentSheet"
+MAINTENANCE_TASK_NAME = "SilentSheet Maintenance Retry"
+MAINTENANCE_VBS_DEST = RUNTIME_DIR / "silentsheet_maintenance_retry.vbs"
+MAINTENANCE_STATE_FILE = RUNTIME_DIR / ".maintenance_retry"
 
 
 # ---------------------------------------------------------------------------
@@ -36,6 +41,83 @@ def generate_vbs() -> str:
         f'WshShell.CurrentDirectory = "{PROJECT_DIR}"\n'
         f'WshShell.Run chr(34) & "{python_exe}" & chr(34) & " " & chr(34) & "{script_path}" & chr(34), 0, True\n'
     )
+
+
+def maintenance_retry_pending() -> bool:
+    try:
+        value = MAINTENANCE_STATE_FILE.read_text(encoding="utf-8").strip()
+    except FileNotFoundError:
+        return False
+    retry_at = datetime.fromisoformat(value)
+    if retry_at.tzinfo is None:
+        raise ValueError("Maintenance retry time is missing its timezone")
+    return datetime.now(timezone.utc) < retry_at
+
+
+def schedule_maintenance_retry(retry_at: datetime) -> None:
+    if retry_at.tzinfo is None or retry_at <= datetime.now(timezone.utc):
+        raise ValueError(
+            "Maintenance retry time must be in the future and timezone-aware"
+        )
+    RUNTIME_DIR.mkdir(exist_ok=True)
+    MAINTENANCE_VBS_DEST.write_text(generate_vbs(), encoding="utf-8")
+    start = retry_at.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    # Windows requires an end boundary for StartWhenAvailable on a one-time task.
+    end = (retry_at.astimezone(timezone.utc) + timedelta(days=3650)).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    user_id = escape(_get_current_user())
+    launcher = escape(str(MAINTENANCE_VBS_DEST))
+    project_dir = escape(str(PROJECT_DIR))
+    xml = f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><TimeTrigger><StartBoundary>{start}</StartBoundary><EndBoundary>{end}</EndBoundary><Enabled>true</Enabled></TimeTrigger></Triggers>
+  <Principals><Principal id="Author"><UserId>{user_id}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal></Principals>
+  <Settings><MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy><DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries><StopIfGoingOnBatteries>false</StopIfGoingOnBatteries><StartWhenAvailable>true</StartWhenAvailable><Enabled>true</Enabled><ExecutionTimeLimit>PT0S</ExecutionTimeLimit></Settings>
+  <Actions Context="Author"><Exec><Command>C:\\Windows\\System32\\wscript.exe</Command><Arguments>//B "{launcher}"</Arguments><WorkingDirectory>{project_dir}</WorkingDirectory></Exec></Actions>
+</Task>"""
+    tmp_path = None
+    MAINTENANCE_STATE_FILE.write_text(retry_at.isoformat(), encoding="utf-8")
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w", encoding="utf-16", suffix=".xml", delete=False
+        ) as tmp:
+            tmp_path = Path(tmp.name)
+            tmp.write(xml)
+        subprocess.run(
+            [
+                "schtasks",
+                "/create",
+                "/tn",
+                MAINTENANCE_TASK_NAME,
+                "/xml",
+                str(tmp_path),
+                "/f",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except (OSError, subprocess.CalledProcessError):
+        MAINTENANCE_STATE_FILE.unlink(missing_ok=True)
+        raise
+    finally:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+
+
+def uninstall_maintenance_retry() -> None:
+    result = subprocess.run(
+        ["schtasks", "/delete", "/tn", MAINTENANCE_TASK_NAME, "/f"],
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0 and not any(
+        marker in result.stderr.lower() for marker in ("cannot find", "does not exist")
+    ):
+        print(f"Failed to remove maintenance retry task: {result.stderr.strip()}")
+    MAINTENANCE_VBS_DEST.unlink(missing_ok=True)
+    MAINTENANCE_STATE_FILE.unlink(missing_ok=True)
 
 
 def install_startup() -> None:
@@ -179,8 +261,12 @@ COMMANDS = {
     "install-logon": install_logon,
     "uninstall-startup": uninstall_startup,
     "uninstall-logon": uninstall_logon,
-    "uninstall": lambda: (uninstall_startup(), uninstall_logon()),
-    "uninstall-all": lambda: (uninstall_startup(), uninstall_logon()),
+    "uninstall": lambda: (
+        uninstall_startup(), uninstall_logon(), uninstall_maintenance_retry()
+    ),
+    "uninstall-all": lambda: (
+        uninstall_startup(), uninstall_logon(), uninstall_maintenance_retry()
+    ),
 }
 
 if __name__ == "__main__":

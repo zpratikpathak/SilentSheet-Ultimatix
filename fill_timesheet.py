@@ -39,11 +39,15 @@ from browser_session import (  # noqa: E402
     AuthenticationCancelledError,
     EasyAuthUnavailableError,
     TimesheetLoadError,
+    TimesheetMaintenanceError,
     authenticate_and_open_timesheet,
+    is_maintenance_page,
     is_transient_page,
+    maintenance_retry_time,
 )
 from config_manager import load_config  # noqa: E402
 from notification import notify, set_default_icon, dismiss  # noqa: E402
+from setup_startup import maintenance_retry_pending, schedule_maintenance_retry  # noqa: E402
 from timesheet_common import (  # noqa: E402
     CHARGE_TYPE_COLUMNS,
     DEFAULT_CHARGE_TYPE,
@@ -252,6 +256,20 @@ def main(argv: list[str] | None = None) -> None:
     if args.action:
         raise SystemExit(f"Unknown action: {args.action}")
 
+    try:
+        if maintenance_retry_pending():
+            print(
+                "Timesheet maintenance is still in progress. Waiting for the scheduled retry."
+            )
+            return
+    except (OSError, ValueError):
+        logger.exception("Could not read the maintenance retry time")
+        notify(
+            "SilentSheet",
+            "Couldn't read the maintenance retry time. Please check the logs.",
+        )
+        return
+
     pratikpathak.main()
     headless = not args.visible
 
@@ -327,6 +345,8 @@ def main(argv: list[str] | None = None) -> None:
         try:
             effort_input = wait.until(find_task_effort_input)
         except Exception:
+            if is_maintenance_page(driver):
+                raise TimesheetMaintenanceError(maintenance_retry_time(driver))
             # If a transient error page rendered after our initial check, treat
             # it as a load failure rather than a missing task.
             if is_transient_page(driver):
@@ -448,6 +468,29 @@ def main(argv: list[str] | None = None) -> None:
                 "The timesheet page wouldn't load after several tries. Please try again later.",
                 duration="short",
             )
+        elif isinstance(e, TimesheetMaintenanceError):
+            if approved_toast is not None:
+                dismiss(approved_toast)
+            try:
+                if e.retry_at is None:
+                    raise ValueError("The maintenance page has no usable recovery time")
+                schedule_maintenance_retry(e.retry_at)
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                logger.exception(
+                    "Could not schedule the maintenance retry: %s",
+                    getattr(error, "stderr", None) or error,
+                )
+                notify(
+                    "Timesheet Under Maintenance",
+                    "Couldn't schedule a retry. Please check the timesheet later.",
+                )
+            else:
+                local_time = e.retry_at.astimezone().strftime("%d %b %Y, %H:%M")
+                notify(
+                    "Timesheet Under Maintenance",
+                    f"Timesheet is under maintenance until {local_time} (local time). "
+                    "I will try again later.",
+                )
         elif isinstance(e, TimeoutError) and "timed out" in str(e).lower():
             error_logger.write_report("EasyAuth approval", exc=e, driver=driver)
 
